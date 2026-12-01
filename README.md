@@ -7,12 +7,10 @@
 
 ---
 
-https://github.com/user-attachments/assets/c09d3691-42c8-4530-a414-2dd737ea8e5f
-
 ## ✨ Features
 
 - 📊 **Real-Time Monitoring**: Track incoming (Download), outgoing (Upload), and combined network speed.
-- 📈 **Live Speed Graph**: Clear visual speed dynamics with a dynamic auto-scaling grid.
+- 📈 **Live Speed Graph**: Clear visual speed dynamics with a dynamic auto-scaling grid and optional manual scale limit.
 - 💾 **Traffic Tracking**: Automatically measures and saves daily network bandwidth consumption with a statistics table.
 - ⚙️ **Customizable Appearance**:
   - Full color customization (window background, graph background, grid, speed lines, scale text).

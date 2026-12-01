@@ -61,6 +61,8 @@ $script:defaultSettings = @{
     windowX          = -1
     windowY          = -1
     selectedInterface = ""  # Пустая строка = все интерфейсы
+    graphLimitAuto   = $true
+    graphLimitValue  = 0     # Bytes/s, 0 = auto
 }
 
 # --- Языки и локализация (i18n) ---
@@ -115,6 +117,11 @@ $script:i18n = @{
         btnRefresh          = "Обновить"
         btnOpenFile         = "Открыть файл"
         btnClose            = "Закрыть"
+        graphLimitMenu      = "Ограничение графика"
+        graphLimitAuto      = "Автоматически"
+        graphLimitCustom    = "Задать значение..."
+        graphLimitPromptTitle = "Ограничение графика"
+        graphLimitPromptMsg = "Введите максимальную скорость (KB/s).\nПример: 1024 = 1 MB/s, 100000 = 100 MB/s"
     }
     en = @{
         interfaceMenu       = "Interfaces"
@@ -166,6 +173,11 @@ $script:i18n = @{
         btnRefresh          = "Refresh"
         btnOpenFile         = "Open File"
         btnClose            = "Close"
+        graphLimitMenu      = "Graph Limit"
+        graphLimitAuto      = "Automatic"
+        graphLimitCustom    = "Set value..."
+        graphLimitPromptTitle = "Graph Limit"
+        graphLimitPromptMsg = "Enter maximum speed (KB/s).\nExample: 1024 = 1 MB/s, 100000 = 100 MB/s"
     }
 }
 
@@ -227,6 +239,8 @@ function SaveSettings {
         windowX         = $form.Location.X
         windowY         = $form.Location.Y
         selectedInterface = $script:selectedInterface
+        graphLimitAuto   = $script:graphLimitAuto
+        graphLimitValue  = $script:graphLimitValue
     }
 
     $json = $settings | ConvertTo-Json -Depth 10
@@ -592,6 +606,8 @@ if ($savedSettings) {
     $script:fontSize          = if ($null -ne $savedSettings.fontSize) { $savedSettings.fontSize } else { $script:defaultSettings.fontSize }
     $script:scaleFontSize     = if ($null -ne $savedSettings.scaleFontSize) { $savedSettings.scaleFontSize } else { $script:defaultSettings.scaleFontSize }
     $script:selectedInterface = if ($null -ne $savedSettings.selectedInterface) { $savedSettings.selectedInterface } else { $script:defaultSettings.selectedInterface }
+    $script:graphLimitAuto   = if ($null -ne $savedSettings.graphLimitAuto)   { [bool]$savedSettings.graphLimitAuto }   else { $script:defaultSettings.graphLimitAuto }
+    $script:graphLimitValue  = if ($null -ne $savedSettings.graphLimitValue)  { [long]$savedSettings.graphLimitValue }  else { $script:defaultSettings.graphLimitValue }
 
     $script:bgColor         = ParseColor $savedSettings.bgColor $script:defaultSettings.bgColor
     $script:graphBg         = ParseColor $savedSettings.graphBg $script:defaultSettings.graphBg
@@ -625,6 +641,8 @@ if ($savedSettings) {
     $script:fontSize          = $script:defaultSettings.fontSize
     $script:scaleFontSize     = $script:defaultSettings.scaleFontSize
     $script:selectedInterface = $script:defaultSettings.selectedInterface
+    $script:graphLimitAuto   = $script:defaultSettings.graphLimitAuto
+    $script:graphLimitValue  = $script:defaultSettings.graphLimitValue
 
     $script:bgColor         = ParseColor $script:defaultSettings.bgColor
     $script:graphBg         = ParseColor $script:defaultSettings.graphBg
@@ -673,6 +691,15 @@ public class User32 {
 
     [DllImport("user32.dll")]
     public static extern bool DestroyIcon(IntPtr hIcon);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+    [DllImport("user32.dll")]
+    public static extern bool ReleaseCapture();
+
+    [DllImport("user32.dll")]
+    public static extern int SendMessage(IntPtr hWnd, int Msg, int wParam, int lParam);
 }
 "@
 
@@ -963,7 +990,10 @@ function UpdateSpeedLabel {
 
 # --- Функция обновления макета ---
 function UpdateLayout {
-    $formWidth = $form.ClientSize.Width
+    if ($script:isUpdatingLayout) { return }
+    $script:isUpdatingLayout = $true
+    try {
+        $formWidth = $form.ClientSize.Width
     $formHeight = $form.ClientSize.Height
     $margin = $script:graphMargin
 
@@ -1110,15 +1140,12 @@ function UpdateLayout {
         }
     }
 
-    # Принудительно перерисовываем
-    $pictureBox.Refresh()
-    foreach ($l in $visibleLabels) {
-        $l.Refresh()
-    }
-
-    # Пересчитываем масштаб графика
+    # Пересчитываем масштаб графика и перерисовываем
     UpdateMaxValue
     DrawGraph
+    } finally {
+        $script:isUpdatingLayout = $false
+    }
 }
 
 # --- Определение направления изменения размера ---
@@ -1146,97 +1173,34 @@ function GetResizeDirection($x, $y) {
 # --- Добавляем обработчики ресайза на все контролы ---
 function AddResizeHandlers($control) {
     $control.Add_MouseDown({
-        if ($_.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
-            # Получаем координаты мыши относительно формы
-            if ($control -eq $form) {
-                $mouseX = $_.X
-                $mouseY = $_.Y
-            } else {
-                $mouseX = $_.X + $control.Location.X
-                $mouseY = $_.Y + $control.Location.Y
+        if ($_.Button -eq [System.Windows.Forms.MouseButtons]::Left -and -not $script:isPinned -and -not $script:clickThrough) {
+            $screenPoint = [System.Windows.Forms.Cursor]::Position
+            $clientPoint = $form.PointToClient($screenPoint)
+            $direction = GetResizeDirection $clientPoint.X $clientPoint.Y
+
+            $WM_NCLBUTTONDOWN = 0x00A1
+            $wParam = 0
+
+            switch ($direction) {
+                "W"  { $wParam = 10 } # HTLEFT
+                "E"  { $wParam = 11 } # HTRIGHT
+                "N"  { $wParam = 12 } # HTTOP
+                "NW" { $wParam = 13 } # HTTOPLEFT
+                "NE" { $wParam = 14 } # HTTOPRIGHT
+                "S"  { $wParam = 15 } # HTBOTTOM
+                "SW" { $wParam = 16 } # HTBOTTOMLEFT
+                "SE" { $wParam = 17 } # HTBOTTOMRIGHT
+                default { $wParam = 2 }  # HTCAPTION (перемещение окна)
             }
 
-            # Проверяем, находится ли мышь на границе
-            $direction = GetResizeDirection $mouseX $mouseY
-            if ($direction -ne "") {
-                if (-not $script:isPinned -and -not $script:clickThrough) {
-                    $script:isResizing = $true
-                    $script:resizeDirection = $direction
-                    $script:resizeStartPoint = New-Object System.Drawing.Point($mouseX, $mouseY)
-                    $script:resizeStartSize = $form.Size
-                    $script:resizeStartLocation = $form.Location
-                    $form.Cursor = [System.Windows.Forms.Cursors]::Default
-                }
-            } else {
-                # Если не на границе - перемещаем окно
-                if (-not $script:isPinned -and -not $script:clickThrough) {
-                    $script:dragging = $true
-                    $script:offsetX = $mouseX
-                    $script:offsetY = $mouseY
-                }
-            }
+            [User32]::ReleaseCapture()
+            [User32]::SendMessage($form.Handle, $WM_NCLBUTTONDOWN, $wParam, 0)
+            SaveSettings
         }
     })
 
     $control.Add_MouseMove({
-        if ($script:isResizing -and -not $script:isPinned -and -not $script:clickThrough) {
-            # Получаем координаты мыши относительно формы
-            if ($control -eq $form) {
-                $mouseX = $_.X
-                $mouseY = $_.Y
-            } else {
-                $mouseX = $_.X + $control.Location.X
-                $mouseY = $_.Y + $control.Location.Y
-            }
-
-            $dx = $mouseX - $script:resizeStartPoint.X
-            $dy = $mouseY - $script:resizeStartPoint.Y
-            $newWidth = $script:resizeStartSize.Width
-            $newHeight = $script:resizeStartSize.Height
-            $newX = $script:resizeStartLocation.X
-            $newY = $script:resizeStartLocation.Y
-
-            switch ($script:resizeDirection) {
-                "E"  { $newWidth = $script:resizeStartSize.Width + $dx }
-                "S"  { $newHeight = $script:resizeStartSize.Height + $dy }
-                "SE" { $newWidth = $script:resizeStartSize.Width + $dx; $newHeight = $script:resizeStartSize.Height + $dy }
-                "W"  { $newWidth = $script:resizeStartSize.Width - $dx; $newX = $script:resizeStartLocation.X + $dx }
-                "N"  { $newHeight = $script:resizeStartSize.Height - $dy; $newY = $script:resizeStartLocation.Y + $dy }
-                "NW" { $newWidth = $script:resizeStartSize.Width - $dx; $newX = $script:resizeStartLocation.X + $dx; $newHeight = $script:resizeStartSize.Height - $dy; $newY = $script:resizeStartLocation.Y + $dy }
-                "NE" { $newWidth = $script:resizeStartSize.Width + $dx; $newHeight = $script:resizeStartSize.Height - $dy; $newY = $script:resizeStartLocation.Y + $dy }
-                "SW" { $newWidth = $script:resizeStartSize.Width - $dx; $newX = $script:resizeStartLocation.X + $dx; $newHeight = $script:resizeStartSize.Height + $dy }
-            }
-
-            if ($newWidth -lt $form.MinimumSize.Width) {
-                if ($script:resizeDirection -match "W") {
-                    $newX = $script:resizeStartLocation.X + ($script:resizeStartSize.Width - $form.MinimumSize.Width)
-                }
-                $newWidth = $form.MinimumSize.Width
-            }
-            if ($newHeight -lt $form.MinimumSize.Height) {
-                if ($script:resizeDirection -match "N") {
-                    $newY = $script:resizeStartLocation.Y + ($script:resizeStartSize.Height - $form.MinimumSize.Height)
-                }
-                $newHeight = $form.MinimumSize.Height
-            }
-
-            $form.Size = New-Object System.Drawing.Size($newWidth, $newHeight)
-            $form.Location = New-Object System.Drawing.Point($newX, $newY)
-            UpdateLayout
-        } elseif ($script:dragging -and -not $script:isPinned -and -not $script:clickThrough) {
-            # Получаем координаты мыши относительно формы
-            if ($control -eq $form) {
-                $mouseX = $_.X
-                $mouseY = $_.Y
-            } else {
-                $mouseX = $_.X + $control.Location.X
-                $mouseY = $_.Y + $control.Location.Y
-            }
-
-            $newX = $form.Location.X + ($mouseX - $script:offsetX)
-            $newY = $form.Location.Y + ($mouseY - $script:offsetY)
-            $form.Location = New-Object System.Drawing.Point($newX, $newY)
-        } else {
+        if (-not $script:isPinned -and -not $script:clickThrough) {
             # Обновляем курсор
             if (-not $script:isPinned -and -not $script:clickThrough) {
                 if ($control -eq $form) {
@@ -1270,14 +1234,7 @@ function AddResizeHandlers($control) {
     })
 
     $control.Add_MouseUp({
-        if ($_.Button -eq [System.Windows.Forms.MouseButtons]::Left) {
-            if ($script:isResizing -or $script:dragging) {
-                $script:dragging = $false
-                $script:isResizing = $false
-                $form.Cursor = [System.Windows.Forms.Cursors]::Default
-                SaveSettings
-            }
-        }
+        $form.Cursor = [System.Windows.Forms.Cursors]::Default
     })
 
     $control.Add_MouseLeave({
@@ -1431,9 +1388,15 @@ function UpdateMaxValue {
         }
     }
 
-    $params = GetScaleParams $peak
-    $script:maxValue = $params.MaxBytes
-    $script:gridStep = $params.StepBytes
+    if ($script:graphLimitAuto -or $script:graphLimitValue -le 0) {
+        $params = GetScaleParams $peak
+        $script:maxValue = $params.MaxBytes
+        $script:gridStep = $params.StepBytes
+    } else {
+        $params = GetScaleParams ([long]$script:graphLimitValue)
+        $script:maxValue = $params.MaxBytes
+        $script:gridStep = $params.StepBytes
+    }
 }
 
 # --- Отрисовка графика ---
@@ -1638,6 +1601,21 @@ function RestartTimer {
             $script:historyDown.RemoveRange(0, $toRemove)
             $script:historyUp.RemoveRange(0, $toRemove)
             $script:historyTotal.RemoveRange(0, $toRemove)
+        }
+
+        # В режиме Click-Through проверяем наведение курсора по экранным координатам
+        if ($script:clickThrough) {
+            $curPos = [System.Windows.Forms.Cursor]::Position
+            $bounds = $form.Bounds
+            $isOver = $bounds.Contains($curPos)
+            if ($isOver -ne $script:isMouseOver) {
+                $script:isMouseOver = $isOver
+                if ($isOver -and -not $script:isPinned) {
+                    $form.Opacity = $script:hoverOpacity
+                } else {
+                    $form.Opacity = $script:opacity
+                }
+            }
         }
 
         UpdateMaxValue
@@ -2182,11 +2160,99 @@ for ($i = 6; $i -le 14; $i += 2) {
     [void]$scaleFontSizeMenuItem.DropDownItems.Add($scaleFontItem)
 }
 
+# Ограничение графика
+function ShowGraphLimitDialog {
+    $inputForm = New-Object System.Windows.Forms.Form
+    $inputForm.Text = T "graphLimitPromptTitle"
+    $inputForm.Size = New-Object System.Drawing.Size(430, 170)
+    $inputForm.StartPosition = "CenterParent"
+    $inputForm.BackColor = $script:bgColor
+    $inputForm.ForeColor = [System.Drawing.Color]::White
+    $inputForm.FormBorderStyle = "FixedDialog"
+    $inputForm.MaximizeBox = $false
+    $inputForm.MinimizeBox = $false
+
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Text = T "graphLimitPromptMsg"
+    $lbl.Location = New-Object System.Drawing.Point(12, 12)
+    $lbl.Size = New-Object System.Drawing.Size(400, 42)
+    $lbl.ForeColor = [System.Drawing.Color]::White
+    $inputForm.Controls.Add($lbl)
+
+    $txt = New-Object System.Windows.Forms.TextBox
+    $txt.Location = New-Object System.Drawing.Point(12, 62)
+    $txt.Size = New-Object System.Drawing.Size(190, 24)
+    $txt.BackColor = [System.Drawing.Color]::FromArgb(45, 45, 48)
+    $txt.ForeColor = [System.Drawing.Color]::White
+    $txt.BorderStyle = "FixedSingle"
+    if ($script:graphLimitValue -gt 0) {
+        $txt.Text = [string][Math]::Round($script:graphLimitValue / 1024)
+    }
+    $inputForm.Controls.Add($txt)
+
+    $btnOk = New-Object System.Windows.Forms.Button
+    $btnOk.Text = "OK"
+    $btnOk.Size = New-Object System.Drawing.Size(80, 26)
+    $btnOk.Location = New-Object System.Drawing.Point(212, 61)
+    $btnOk.FlatStyle = "Flat"
+    $btnOk.ForeColor = [System.Drawing.Color]::White
+    $btnOk.BackColor = [System.Drawing.Color]::FromArgb(0, 120, 212)
+    $btnOk.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $inputForm.Controls.Add($btnOk)
+    $inputForm.AcceptButton = $btnOk
+
+    $btnCancel = New-Object System.Windows.Forms.Button
+    $btnCancel.Text = T "btnClose"
+    $btnCancel.Size = New-Object System.Drawing.Size(80, 26)
+    $btnCancel.Location = New-Object System.Drawing.Point(302, 61)
+    $btnCancel.FlatStyle = "Flat"
+    $btnCancel.ForeColor = [System.Drawing.Color]::White
+    $btnCancel.BackColor = [System.Drawing.Color]::FromArgb(45, 45, 48)
+    $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $inputForm.Controls.Add($btnCancel)
+    $inputForm.CancelButton = $btnCancel
+
+    if ($inputForm.ShowDialog($form) -eq [System.Windows.Forms.DialogResult]::OK) {
+        $val = 0
+        if ([int]::TryParse($txt.Text.Trim(), [ref]$val) -and $val -gt 0) {
+            $script:graphLimitValue = [long]($val * 1024)
+            $script:graphLimitAuto = $false
+            UpdateMaxValue
+            DrawGraph
+            UpdateMenuCheckmarks
+            SaveSettings
+        }
+    }
+}
+
+$graphLimitMenuItem = New-Object System.Windows.Forms.ToolStripMenuItem
+$graphLimitMenuItem.Text = T "graphLimitMenu"
+
+$graphLimitAutoItem = New-Object System.Windows.Forms.ToolStripMenuItem
+$graphLimitAutoItem.Text = T "graphLimitAuto"
+$graphLimitAutoItem.Add_Click({
+    $script:graphLimitAuto = $true
+    $script:graphLimitValue = 0
+    UpdateMaxValue
+    DrawGraph
+    UpdateMenuCheckmarks
+    SaveSettings
+})
+
+$graphLimitCustomItem = New-Object System.Windows.Forms.ToolStripMenuItem
+$graphLimitCustomItem.Text = T "graphLimitCustom"
+$graphLimitCustomItem.Add_Click({
+    ShowGraphLimitDialog
+})
+
+[void]$graphLimitMenuItem.DropDownItems.Add($graphLimitAutoItem)
+[void]$graphLimitMenuItem.DropDownItems.Add($graphLimitCustomItem)
+
 # Прозрачность
 $opacityMenuItem = New-Object System.Windows.Forms.ToolStripMenuItem
 $opacityMenuItem.Text = "Прозрачность"
 
-for ($i = 100; $i -ge 10; $i -= 10) {
+for ($i = 100; $i -ge 0; $i -= 10) {
     $opacityItem = New-Object System.Windows.Forms.ToolStripMenuItem
     $opacityItem.Text = "$i%"
     $opacityItem.Tag = $i / 100
@@ -2204,7 +2270,7 @@ for ($i = 100; $i -ge 10; $i -= 10) {
 $hoverOpacityMenuItem = New-Object System.Windows.Forms.ToolStripMenuItem
 $hoverOpacityMenuItem.Text = "Прозрачность при наведении"
 
-for ($i = 100; $i -ge 10; $i -= 10) {
+for ($i = 100; $i -ge 0; $i -= 10) {
     $hoverItem = New-Object System.Windows.Forms.ToolStripMenuItem
     $hoverItem.Text = "$i%"
     $hoverItem.Tag = $i / 100
@@ -2271,9 +2337,11 @@ $createShortcutMenuItem.Add_Click({
 })
 
 # Выход
+$script:isExiting = $false
 $exitMenuItem = New-Object System.Windows.Forms.ToolStripMenuItem
 $exitMenuItem.Text = T "exitMenu"
 $exitMenuItem.Add_Click({
+    $script:isExiting = $true
     SaveTrafficHistory
     SaveSettings
     $notifyIcon.Visible = $false
@@ -2298,6 +2366,7 @@ $exitMenuItem.Add_Click({
 [void]$contextMenu.Items.Add($lineThicknessMenuItem)
 [void]$contextMenu.Items.Add($fontSizeMenuItem)
 [void]$contextMenu.Items.Add($scaleFontSizeMenuItem)
+[void]$contextMenu.Items.Add($graphLimitMenuItem)
 [void]$contextMenu.Items.Add("-")
 [void]$contextMenu.Items.Add($opacityMenuItem)
 [void]$contextMenu.Items.Add($hoverOpacityMenuItem)
@@ -2377,13 +2446,13 @@ function UpdateMenuCheckmarks {
 
     foreach ($item in $opacityMenuItem.DropDownItems) {
         if ($item -is [System.Windows.Forms.ToolStripMenuItem]) {
-            $item.Checked = ($item.Tag -eq $script:opacity)
+            $item.Checked = ([Math]::Abs($item.Tag - $script:opacity) -lt 0.01)
         }
     }
 
     foreach ($item in $hoverOpacityMenuItem.DropDownItems) {
         if ($item -is [System.Windows.Forms.ToolStripMenuItem]) {
-            $item.Checked = ($item.Tag -eq $script:hoverOpacity)
+            $item.Checked = ([Math]::Abs($item.Tag - $script:hoverOpacity) -lt 0.01)
         }
     }
 
@@ -2432,6 +2501,8 @@ function UpdateMenuCheckmarks {
     $posLeftItem.Checked   = ($script:labelPosition -eq 2)
     $posRightItem.Checked  = ($script:labelPosition -eq 3)
 
+    $graphLimitAutoItem.Checked   = $script:graphLimitAuto
+    $graphLimitCustomItem.Checked = (-not $script:graphLimitAuto)
     $pinMenuItem.Checked          = $script:isPinned
     $clickThroughMenuItem.Checked = $script:clickThrough
     $langRuItem.Checked           = ($script:language -eq "ru")
@@ -2461,6 +2532,8 @@ $notifyIcon.Add_Click({
             $form.Hide()
         } else {
             $form.Show()
+            $form.Activate()
+            $form.BringToFront()
         }
     }
 })
@@ -2488,6 +2561,12 @@ $form.Add_Resize({
 
 # --- Закрытие формы ---
 $form.Add_FormClosing({
+    if (-not $script:isExiting) {
+        $_.Cancel = $true
+        $form.Hide()
+        return
+    }
+
     if ($script:timer) {
         $script:timer.Stop()
         $script:timer.Dispose()
@@ -2529,4 +2608,4 @@ UpdateMenuCheckmarks
 UpdateLayout
 UpdateInterfaceList
 
-[void]$form.ShowDialog()
+[System.Windows.Forms.Application]::Run($form)
